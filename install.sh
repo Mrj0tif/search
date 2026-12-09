@@ -8,7 +8,10 @@ set -e
 
 DIR="${0:A:h}"
 ZSHRC="${ZDOTDIR:-$HOME}/.zshrc"
-LINE="source \"$DIR/search.zsh\""
+# ${(qq)…} : chemin entre apostrophes, échappé par zsh. Un nom de dossier
+# contenant « " », « $ » ou « ` » ne peut donc pas injecter de commande dans
+# ~/.zshrc.
+LINE="source ${(qq)DIR}/search.zsh"
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "✗ python3 introuvable. Installe-le (ex. : brew install python) puis relance."

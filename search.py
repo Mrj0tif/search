@@ -127,6 +127,22 @@ def truncate(text: str, width: int, left: bool = False) -> str:
     return "".join(kept) + "…"
 
 
+def safe_display(text: str) -> str:
+    """Rend un texte non fiable (nom de fichier) sûr à afficher dans le terminal.
+
+    Sécurité : un nom de fichier peut contenir n'importe quel caractère, y
+    compris ESC (\\x1b). Affiché tel quel, un fichier téléchargé pourrait donc
+    injecter des séquences d'échappement dans le terminal (changer le titre,
+    écrire dans le presse-papiers via OSC 52, brouiller l'affichage…).
+    On remplace aussi les caractères de format invisibles (U+202E « right-to-left
+    override », espaces de largeur nulle…) qui permettent de déguiser une
+    extension : « facture\u202efdp.app » s'afficherait « facturepp a.pdf ».
+
+    Chaque caractère dangereux devient « ? » (catégories Unicode Cc et Cf).
+    """
+    return "".join("?" if unicodedata.category(c) in ("Cc", "Cf") else c for c in text)
+
+
 def pretty_path(path: str) -> str:
     """Remplace le dossier personnel par « ~ »."""
     if path == HOME:
@@ -254,18 +270,27 @@ def _score_exact(entry: Entry, tokens: List[str], full: str) -> Optional[Result]
     return Result(entry, score, spans)
 
 
-def _score_fuzzy(entry: Entry, pattern: "re.Pattern[str]") -> Optional[Result]:
+def _score_fuzzy(entry: Entry, query: str) -> Optional[Result]:
     """Score « flou » : les lettres de la requête apparaissent dans l'ordre.
 
     Ex. « rprtfnl » trouve « rapport_final.pdf ». Score volontairement plus
     bas que les correspondances exactes.
+
+    Sécurité : on parcourt le nom une seule fois avec str.find (temps linéaire).
+    Une regex du type « r.*?p.*?r… » pouvait exploser en temps sur un nom de
+    fichier piégé (ReDoS) et figer complètement l'interface.
     """
-    m = pattern.search(entry.norm_name)
-    if not m:
-        return None
-    spans = [m.span(g) for g in range(1, (m.lastindex or 0) + 1)]
-    spread = m.end() - m.start()
-    score = 40.0 - spread - entry.depth * 3 - len(entry.norm_name) * 0.2
+    name = entry.norm_name
+    spans = []
+    pos = 0
+    for ch in query:
+        i = name.find(ch, pos)
+        if i < 0:
+            return None
+        spans.append((i, i + 1))
+        pos = i + 1
+    spread = spans[-1][1] - spans[0][0]
+    score = 40.0 - spread - entry.depth * 3 - len(name) * 0.2
     return Result(entry, score, spans)
 
 
@@ -294,11 +319,10 @@ def search(entries: List[Entry], query: str, kind: str) -> List[Result]:
     # Peu de résultats exacts ? On complète par une recherche floue (un seul mot).
     if len(results) < FUZZY_THRESHOLD and len(tokens) == 1 and len(full) > 1:
         seen = {id(r.entry) for r in results}
-        pattern = re.compile(".*?".join("(" + re.escape(c) + ")" for c in full))
         for e in snapshot:
             if id(e) in seen:
                 continue
-            r = _score_fuzzy(e, pattern)
+            r = _score_fuzzy(e, full)
             if r:
                 results.append(r)
 
@@ -519,8 +543,8 @@ class App:
     def _render_result(self, res: Result, selected: bool, width: int) -> str:
         e = res.entry
         marker = f"{ACCENT}❯{RESET}" if selected else " "
-        name = e.name + ("/" if e.is_dir else "")
-        parent = pretty_path(os.path.dirname(e.path))
+        name = safe_display(e.name) + ("/" if e.is_dir else "")
+        parent = safe_display(pretty_path(os.path.dirname(e.path)))
 
         # Le nom prend au plus ~55 % de la largeur, le chemin parent le reste.
         name_w = min(text_width(name), max(10, int((width - 6) * 0.55)))
@@ -675,7 +699,7 @@ def _root_label(path: str) -> str:
     base = os.path.basename(path.rstrip("/"))
     if os.path.dirname(path.rstrip("/")) == HOME and base in labels:
         return labels[base]
-    return pretty_path(path)
+    return safe_display(pretty_path(path))
 
 
 def _highlight(text: str, spans: List[Tuple[int, int]], base: str) -> str:
@@ -717,9 +741,30 @@ def target_directory(entry: Entry) -> str:
     return entry.path if entry.is_dir else os.path.dirname(entry.path)
 
 
+def is_plain_folder(path: str) -> bool:
+    """Vrai seulement pour un dossier « ordinaire », vérifié au moment de l'action.
+
+    Sécurité : `open <chemin>` *lance* ce qu'on lui donne. Sur un dossier normal
+    il ouvre une fenêtre Finder, mais sur un paquet (« Malware.app »,
+    « x.workflow », « y.prefPane »…) il exécute ou installe le paquet. Et un
+    élément indexé comme dossier peut avoir été remplacé par un fichier depuis.
+    On exige donc, au moment même de l'action :
+      * que ce soit un vrai dossier (pas un fichier, pas un lien symbolique) ;
+      * que son nom n'ait pas d'extension (les paquets macOS en ont toujours une).
+    """
+    return (os.path.isdir(path) and not os.path.islink(path)
+            and not os.path.splitext(os.path.basename(path))[1])
+
+
 def reveal_in_finder(entry: Entry) -> None:
-    """Ouvre le Finder : affiche le contenu d'un dossier, ou sélectionne un fichier."""
-    cmd = ["open", entry.path] if entry.is_dir else ["open", "-R", entry.path]
+    """Ouvre le Finder sans jamais exécuter l'élément choisi.
+
+    * dossier ordinaire → `open` affiche son contenu ;
+    * tout le reste     → `open -R` (« Reveal ») se contente de le sélectionner
+      dans sa fenêtre Finder, sans l'ouvrir ni le lancer.
+    """
+    path = os.path.abspath(entry.path)
+    cmd = ["open", path] if is_plain_folder(path) else ["open", "-R", path]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -752,7 +797,14 @@ def open_terminal(directory: str) -> bool:
     `open -a <App> <dossier>` est compris par Terminal, iTerm, Ghostty, Warp…
     qui ouvrent alors une nouvelle fenêtre positionnée dans ce dossier.
     Retourne False si l'application n'a pas pu être lancée.
+
+    Sécurité : passer un *fichier* à `open -a Terminal` l'exécute (c'est ainsi
+    que s'ouvrent les scripts .command). On vérifie donc juste avant que la
+    cible est bien un dossier, et on passe son chemin réel absolu.
     """
+    directory = os.path.realpath(directory)
+    if not os.path.isdir(directory):
+        return False
     result = subprocess.run(["open", "-a", terminal_app(), directory],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return result.returncode == 0
@@ -782,7 +834,10 @@ def main() -> int:
         return 2
 
     env_roots = os.environ.get("SEARCH_ROOTS")
-    roots = [os.path.expanduser(r) for r in env_roots.split(":") if r] if env_roots else DEFAULT_ROOTS
+    # abspath : tous les chemins indexés commencent par « / », donc aucun ne peut
+    # être confondu avec une option (« -… ») quand on le passe à `open`.
+    roots = ([os.path.abspath(os.path.expanduser(r)) for r in env_roots.split(":") if r]
+             if env_roots else DEFAULT_ROOTS)
 
     indexer = Indexer(roots)
     indexer.start()
@@ -806,7 +861,7 @@ def main() -> int:
         opened = open_terminal(directory) if want_terminal else False
 
         # Petit récapitulatif dans le style « ⏺ action / ⎿ détail ».
-        label = choice.name + ("/" if choice.is_dir else "")
+        label = safe_display(choice.name) + ("/" if choice.is_dir else "")
         done = []
         if not args.no_finder:
             done.append("Finder ouvert")
@@ -814,7 +869,7 @@ def main() -> int:
             done.append(f"nouveau terminal ({terminal_app()})")
         elif want_terminal:
             done.append(f"{ACCENT}impossible d'ouvrir {terminal_app()}{GREY}")
-        done.append(pretty_path(directory))
+        done.append(safe_display(pretty_path(directory)))
         term.write(f"{ACCENT}⏺{RESET} {BOLD}{label}{RESET}\r\n")
         term.write(f"  {GREY}⎿  {' · '.join(done)}{RESET}\r\n")
     return 0
